@@ -26,9 +26,9 @@ __all__ = (
 ERROR = "invalid authorization request"
 STAGES = ("policy", "request", "client", "redirect", "pkce", "decision")
 TYPES = ("web", "native")
-MODES = ("query", "form_post", "fragment")
+MODES = ("query", "form_post")
 LOOPBACK = ("127.0.0.1", "localhost")
-URI = re.compile(r"^(https?)://([a-z0-9.-]+)(?::(\d{1,5}))?([^?#]*)(\?[^#]*)?(#.*)?$")
+URI = re.compile(r"^(https?)://([A-Za-z0-9.-]+)(?::(\d{1,5}))?([^?#]*)(\?[^#]*)?(#.*)?$")
 CLIENT = re.compile(r"^[a-z][a-z0-9-]{2,31}$")
 STATE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 NONCE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
@@ -94,10 +94,11 @@ def _normalize(uri, native):
     if match is None:
         _fail()
     scheme = match.group(1)
-    host = match.group(2)
+    host = match.group(2).lower()
     port = match.group(3)
-    fragment = match.group(6)
-    if fragment is not None and len(fragment) > 64:
+    if match.group(6) is not None:
+        # A fragment can never name a registered target; its presence
+        # makes the whole URI malformed.
         _fail()
     if scheme == "http":
         if not native or host not in LOOPBACK:
@@ -111,19 +112,29 @@ def _normalize(uri, native):
         "scheme": scheme,
         "host": host,
         "port": number,
-        "path": (match.group(4) or "/").lower(),
+        "path": match.group(4) or "/",
         "query": match.group(5) or "",
     }
 
 
 def _match_entry(entry, target, native):
+    """Exact five-tuple match; no prefix or substring matching.
+
+    The only divergence from strict equality is the native loopback
+    exemption, and it applies solely when the *registered* port is
+    literally zero, letting the OS-assigned ephemeral port differ.
+    """
     if entry["scheme"] != target["scheme"] or entry["host"] != target["host"]:
         return False
     if entry["path"] != target["path"] or entry["query"] != target["query"]:
         return False
     if entry["port"] == target["port"]:
         return True
-    if native and target["host"] in LOOPBACK:
+    if (
+        native
+        and entry["port"] == 0
+        and target["host"] in LOOPBACK
+    ):
         return True
     return False
 
@@ -201,8 +212,6 @@ def read_request(policy, request):
     redirect_uri = _text(raw["redirect_uri"], 256)
     response_type = _text(raw["response_type"], 32)
     mode = _text(raw["response_mode"], 16)
-    if mode not in MODES:
-        _fail()
     state = _text(raw["state"], 64)
     nonce = raw["nonce"]
     if nonce is not None:
@@ -249,9 +258,13 @@ def resolve_client(read):
             break
     if client is None:
         return _skip("client", "unknown_client")
-    if "code" not in read["response_type"].split(" "):
+    if read["response_type"] != "code":
+        # "code token", "token code" and any other combination are
+        # hybrid/implicit flows and are refused outright.
         return _skip("client", "unsupported_response_type")
-    if read["response_mode"] == "fragment" and read["response_type"] == "token":
+    if read["response_mode"] not in MODES:
+        # The code flow may only return via query or form_post;
+        # a fragment would leak the code into the user agent.
         return _skip("client", "bad_response_mode")
     state = dict(read)
     state.update(
@@ -273,7 +286,7 @@ def match_redirect(cliented):
     target = _normalize(cliented["redirect_uri"], native)
     chosen = None
     for entry in cliented["client"]["registered"]:
-        if entry["host"] == target["host"] and target["path"].startswith(entry["path"]):
+        if _match_entry(entry, target, native):
             chosen = entry
             break
     if chosen is None:
@@ -294,17 +307,18 @@ def verify_binding(redirected):
     """Check state, nonce, PKCE and the requested authentication age."""
     if redirected.get("state") != "redirected":
         return redirected
-    if not redirected["state_param"]:
+    if STATE.match(redirected["state_param"]) is None:
         return _skip("pkce", "bad_state")
     nonce = redirected["nonce"]
-    if nonce is not None and NONCE.match(nonce) is None:
+    if nonce is None or NONCE.match(nonce) is None:
         return _skip("pkce", "bad_nonce")
     challenge = redirected["code_challenge"]
     if challenge is None or VERIFIER.match(challenge) is None:
         return _skip("pkce", "pkce_required")
-    if redirected["code_challenge_method"] not in ("S256", "plain"):
+    if redirected["code_challenge_method"] != "S256":
+        # "plain" stores the verifier in the clear and is refused.
         return _skip("pkce", "bad_pkce_method")
-    if redirected["max_age"] is not None and redirected["max_age"] > redirected["policy_max_age"] * 10:
+    if redirected["max_age"] is not None and redirected["max_age"] > redirected["policy_max_age"]:
         return _skip("pkce", "max_age_exceeded")
     state = dict(redirected)
     state.update({"state": "bound", "stage": "pkce", "stages": list(STAGES[:5])})
